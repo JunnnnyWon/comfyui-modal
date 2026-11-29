@@ -1231,6 +1231,9 @@ function buildPanel() {
         urlInput.value = "";
         filenameInput.value = "";
         await loadModels();
+        // The download route already created the placeholder, so the list
+        // reload reports no change; refresh dropdowns explicitly.
+        await refreshNodeDropdowns();
       } else {
         throw new Error(data.message || "Download failed");
       }
@@ -1336,6 +1339,7 @@ function buildPanel() {
         batchStatusEl.textContent = `Done - ${pending.length} model(s) downloaded.`;
         showToast(`${pending.length} model(s) downloaded!`, "success");
         await loadModels();
+        await refreshNodeDropdowns();
       } else {
         throw new Error(data.message || "Unknown error");
       }
