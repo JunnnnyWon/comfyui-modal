@@ -121,13 +121,13 @@ Models are stored in a Modal Volume (`comfyui-models`), not locally.
 
 | Action | How |
 |--------|-----|
-| **View models** | Models section in the sidebar |
+| **View models** | Models section in the sidebar. Since v2.0.4 the list is read by a small CPU-only Modal function, so loading or refreshing it no longer wakes a GPU container |
 | **Download a model** | Paste URL + filename in Add Model, click Download |
 | **Delete a model** | Click ✕ next to any model |
 | **Use a cloud model in nodes** | Pick `modal-<filename>` in the node dropdown. These zero-byte placeholders are created automatically (see below) |
 | **Create a placeholder manually** | Click ⬇L next to the model. ✓L means it is already visible in dropdowns |
 
-**Placeholders.** ComfyUI only lists model files it can see on disk, so for each model on the Modal volume the node creates an empty `modal-<filename>` file in the matching local `models/` folder. This happens after a download, when the Models list loads, and on **Sync → Refresh status**, which also removes placeholders for models that are gone from the volume. When a prompt is sent to Modal, the `modal-` prefix is removed so the cloud GPU loads the real file. Placeholders are empty, so they only work with **Modal ON**. In Local mode, use a real local copy of the model.
+**Placeholders.** ComfyUI only lists model files it can see on disk, so for each model on the Modal volume the node creates an empty `modal-<filename>` file in the matching local `models/` folder. This happens after a download, whenever the Models list loads or refreshes, and on **Sync → Refresh status**. Both listings also remove placeholders for models that are gone from the volume. When a prompt is sent to Modal, the `modal-` prefix is removed so the cloud GPU loads the real file. Placeholders are empty, so they only work with **Modal ON**. In Local mode, use a real local copy of the model.
 
 ### GPU options
 

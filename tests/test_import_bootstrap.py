@@ -44,7 +44,6 @@ def test_init_bootstraps_repo_path_before_importing_workflow_inputs() -> None:
         "health_check",
         "download_model",
         "batch_download_models",
-        "list_models",
         "delete_model",
         "set_gpu",
         "get_gpu",

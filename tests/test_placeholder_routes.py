@@ -14,7 +14,7 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 _CLIENT_FUNCTIONS = (
     "run_prompt", "get_object_info", "health_check", "download_model",
-    "batch_download_models", "list_models", "delete_model", "set_gpu", "get_gpu",
+    "batch_download_models", "delete_model", "set_gpu", "get_gpu",
     "sync_custom_nodes", "get_sync_status", "upload_model_to_volume",
     "upload_model_chunk", "clear_cache",
 )
@@ -110,23 +110,57 @@ def test_models_route_syncs_placeholders_and_reports_local_state(
     (models / "clip_vision").mkdir()
     (models / "clip_vision" / "modal-vit.safetensors").touch()
 
-    async def list_models() -> dict:
+    (models / "ipadapter").mkdir()
+    (models / "ipadapter" / "modal-gone.safetensors").touch()
+    (models / "vae").mkdir()
+    (models / "vae" / "ae.safetensors").write_bytes(b"real")
+    calls: list[str] = []
+
+    async def get_sync_status() -> dict:
+        calls.append("get_sync_status")
         return {
-            "checkpoints": [{"name": "sdxl.safetensors", "size": 10, "folder": "checkpoints"}],
-            "loras": [],
+            "models": [
+                {"folder": "unet", "name": "flux.safetensors", "size": 30},
+                {"folder": "checkpoints", "name": "sdxl.safetensors", "size": 10},
+                {"folder": "diffusion_models", "name": "wan.safetensors", "size": 20},
+                {"folder": "checkpoints", "name": "a.safetensors", "size": 5},
+                {"folder": "vae", "name": "ae.safetensors", "size": 4},
+                {"folder": "clip_vision", "name": "vit.safetensors", "size": 7},
+            ],
+            "custom_nodes": [],
         }
 
-    _module, handlers = _load_node(monkeypatch, tmp_path, _fake_client(list_models=list_models))
+    _module, handlers = _load_node(monkeypatch, tmp_path, _fake_client(get_sync_status=get_sync_status))
 
     resp = asyncio.run(handlers[("GET", "/comfymodal/models")](_Request()))
 
     assert resp.status == 200
-    assert resp.data["checkpoints"][0]["local"] == "placeholder"
+    assert calls == ["get_sync_status"]
+    # Every panel section is present; checkpoint-family files are grouped and keep their real folder.
+    assert set(resp.data) == {
+        "checkpoints", "loras", "vae", "controlnet", "upscale_models",
+        "embeddings", "clip", "text_encoders", "_placeholders",
+    }
+    assert [(f["folder"], f["name"]) for f in resp.data["checkpoints"]] == [
+        ("checkpoints", "a.safetensors"),
+        ("checkpoints", "sdxl.safetensors"),
+        ("diffusion_models", "wan.safetensors"),
+        ("unet", "flux.safetensors"),
+    ]
+    assert resp.data["checkpoints"][1] == {
+        "name": "sdxl.safetensors", "size": 10, "folder": "checkpoints", "local": "placeholder",
+    }
+    assert resp.data["vae"] == [{"name": "ae.safetensors", "size": 4, "folder": "vae", "local": "file"}]
+    assert resp.data["loras"] == []
     assert resp.data["_placeholders"] == {"changed": True}
     assert (models / "checkpoints" / "modal-sdxl.safetensors").exists()
+    assert (models / "unet" / "modal-flux.safetensors").exists()
+    assert not (models / "vae" / "modal-ae.safetensors").exists()
     assert not (models / "loras" / "modal-old.safetensors").exists()
-    # clip_vision is not covered by list_models, so its placeholder must survive.
+    # The listing covers every volume folder, including ones the panel does not show:
+    # placeholders are created and pruned there too.
     assert (models / "clip_vision" / "modal-vit.safetensors").exists()
+    assert not (models / "ipadapter" / "modal-gone.safetensors").exists()
 
 
 def test_inject_and_delete_routes_manage_placeholder(

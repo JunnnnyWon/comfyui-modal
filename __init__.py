@@ -230,7 +230,7 @@ except Exception as e:
 
 try:
     import modal as _modal_pkg
-    from modal_client import run_prompt, get_object_info, health_check, download_model, batch_download_models, list_models, delete_model, set_gpu, get_gpu, sync_custom_nodes, get_sync_status, upload_model_to_volume, upload_model_chunk, clear_cache
+    from modal_client import run_prompt, get_object_info, health_check, download_model, batch_download_models, delete_model, set_gpu, get_gpu, sync_custom_nodes, get_sync_status, upload_model_to_volume, upload_model_chunk, clear_cache
     _modal_available = True
     _maybe_auto_deploy()
 except ImportError:
@@ -246,7 +246,6 @@ except ImportError:
     def health_check(*a, **kw): raise RuntimeError("modal not installed")
     def download_model(*a, **kw): raise RuntimeError("modal not installed")
     def batch_download_models(*a, **kw): raise RuntimeError("modal not installed")
-    def list_models(*a, **kw): raise RuntimeError("modal not installed")
     def delete_model(*a, **kw): raise RuntimeError("modal not installed")
     def sync_custom_nodes(*a, **kw): raise RuntimeError("modal not installed")
     def get_sync_status(*a, **kw): raise RuntimeError("modal not installed")
@@ -264,12 +263,40 @@ try:
 except Exception:
     _MODELS_ROOT = os.path.join(_COMFYUI_ROOT, "models")
 
-# Folders covered by ComfyAPI.list_models in comfyapp.py. Stale placeholders are
-# only pruned inside these folders when syncing from that (partial) listing.
-_LIST_MODELS_FOLDERS = (
-    "checkpoints", "diffusion_models", "unet", "loras", "vae", "controlnet",
-    "upscale_models", "embeddings", "clip", "text_encoders",
-)
+# Sections of the sidebar Models panel; keys must match FOLDERS in
+# web/modal-settings.js. "checkpoints" also lists diffusion_models/ and unet/
+# files, and each file keeps its real "folder" so inject/delete use the right path.
+_MODELS_PANEL_SECTIONS = {
+    "checkpoints": ("checkpoints", "diffusion_models", "unet"),
+    "loras": ("loras",),
+    "vae": ("vae",),
+    "controlnet": ("controlnet",),
+    "upscale_models": ("upscale_models",),
+    "embeddings": ("embeddings",),
+    "clip": ("clip",),
+    "text_encoders": ("text_encoders",),
+}
+
+
+def _group_models_for_panel(remote_models: list) -> dict:
+    """Group a get_volume_status model listing into the Models panel sections."""
+    by_folder: dict = {}
+    for m in remote_models:
+        if not isinstance(m, dict):
+            continue
+        folder, name = m.get("folder"), m.get("name")
+        if isinstance(folder, str) and isinstance(name, str):
+            by_folder.setdefault(folder, []).append(
+                {"name": name, "size": m.get("size", 0), "folder": folder}
+            )
+    return {
+        section: [
+            f
+            for folder in folders
+            for f in sorted(by_folder.get(folder, []), key=lambda f: f["name"])
+        ]
+        for section, folders in _MODELS_PANEL_SECTIONS.items()
+    }
 
 
 def _sync_placeholders_safe(remote_models: list, folders=None):
@@ -663,24 +690,20 @@ if _server:
 
     @_server.routes.get("/comfymodal/models")
     async def modal_list_models(request: web.Request) -> web.Response:
+        # get_volume_status is a CPU-only Modal function, so this never wakes a GPU container.
         try:
-            result = await list_models()
+            remote = await get_sync_status()
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=503)
 
-        remote_models = [
-            {"folder": f.get("folder", key), "name": f.get("name")}
-            for key, files in result.items() if isinstance(files, list)
-            for f in files if isinstance(f, dict)
-        ]
-        sync = _sync_placeholders_safe(remote_models, _LIST_MODELS_FOLDERS)
+        remote_models = remote.get("models", []) if isinstance(remote, dict) else []
+        # The listing covers every folder on the volume, so prune stale placeholders everywhere.
+        sync = _sync_placeholders_safe(remote_models)
+        result = _group_models_for_panel(remote_models)
         models_root = Path(_MODELS_ROOT)
-        for key, files in result.items():
-            if not isinstance(files, list):
-                continue
+        for files in result.values():
             for f in files:
-                if isinstance(f, dict):
-                    f["local"] = local_reference(models_root, f.get("folder", key), f.get("name", ""))
+                f["local"] = local_reference(models_root, f["folder"], f["name"])
         result["_placeholders"] = {"changed": bool(sync and sync.changed)}
         return web.json_response(result)
 

@@ -20,7 +20,7 @@ if _NODE_DIR not in sys.path:
 # Bump this version whenever comfyapp.py (or a module it ships, like
 # workflow_inputs.py) changes. The custom node compares this against the last
 # deployed version and re-runs `modal deploy` only when the version changes.
-COMFYAPP_VERSION = "2.0.3"
+COMFYAPP_VERSION = "2.0.4"
 
 APP_NAME = "comfyui"
 VOLUME_NAME = "comfyui-models"
@@ -464,41 +464,6 @@ class _ComfyAPIMixin:
     @modal.method()
     def health(self):
         return {"status": "ok"}
-
-    @modal.method()
-    def list_models(self):
-        import os
-
-        vol.reload()
-
-        # Standalone folders shown as their own sections
-        solo_folders = ["loras", "vae", "controlnet", "upscale_models",
-                        "embeddings", "clip", "text_encoders"]
-        result = {}
-        for folder in solo_folders:
-            folder_path = os.path.join(MODELS_PATH, folder)
-            if not os.path.isdir(folder_path):
-                result[folder] = []
-                continue
-            files = []
-            for fname in sorted(os.listdir(folder_path)):
-                fpath = os.path.join(folder_path, fname)
-                if os.path.isfile(fpath):
-                    files.append({"name": fname, "size": os.path.getsize(fpath), "folder": folder})
-            result[folder] = files
-        # Checkpoint-family folders all shown under "checkpoints" in the sidebar,
-        # but each file carries its real "folder" so inject/delete uses the right path.
-        checkpoint_family = ["checkpoints", "diffusion_models", "unet"]
-        result["checkpoints"] = []
-        for folder in checkpoint_family:
-            folder_path = os.path.join(MODELS_PATH, folder)
-            if not os.path.isdir(folder_path):
-                continue
-            for fname in sorted(os.listdir(folder_path)):
-                fpath = os.path.join(folder_path, fname)
-                if os.path.isfile(fpath):
-                    result["checkpoints"].append({"name": fname, "size": os.path.getsize(fpath), "folder": folder})
-        return result
 
     @modal.method()
     def delete_model(self, folder: str, filename: str):

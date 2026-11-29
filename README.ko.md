@@ -121,13 +121,13 @@ Modal 앱이 백그라운드에서 자동으로 배포됩니다. 진행 상황�
 
 | 작업 | 방법 |
 |------|------|
-| **모델 목록 보기** | 사이드바 Models 섹션 |
+| **모델 목록 보기** | 사이드바 Models 섹션. v2.0.4부터는 CPU 전용의 작은 Modal 함수가 목록을 읽으므로, 목록을 불러오거나 새로 고쳐도 GPU 컨테이너가 깨어나지 않습니다 |
 | **모델 다운로드** | Add Model에 URL + 파일명 입력 후 Download 클릭 |
 | **모델 삭제** | 모델 옆 ✕ 버튼 클릭 |
 | **클라우드 모델을 노드에서 사용** | 노드 드롭다운에서 `modal-<파일명>` 선택. 0바이트 placeholder는 자동으로 생성됩니다(아래 참고) |
 | **placeholder 수동 생성** | 모델 옆 ⬇L 클릭. ✓L은 이미 드롭다운에 보인다는 뜻입니다 |
 
-**Placeholder.** ComfyUI는 디스크에 있는 모델 파일만 목록에 보여 주므로, Modal 볼륨의 모델마다 로컬 `models/`의 같은 폴더에 빈 `modal-<파일명>` 파일을 만듭니다. 다운로드 직후, Models 목록을 불러올 때, **Sync → Refresh status**를 누를 때 생성되며, Refresh status는 볼륨에서 사라진 모델의 placeholder도 정리합니다. Modal로 프롬프트를 보낼 때 `modal-` 접두사가 자동으로 제거되어 클라우드 GPU가 실제 파일을 불러옵니다. placeholder는 빈 파일이라 **Modal ON** 상태에서만 동작합니다. Local 모드에서는 실제 로컬 모델 파일을 사용하세요.
+**Placeholder.** ComfyUI는 디스크에 있는 모델 파일만 목록에 보여 주므로, Modal 볼륨의 모델마다 로컬 `models/`의 같은 폴더에 빈 `modal-<파일명>` 파일을 만듭니다. 다운로드 직후, Models 목록을 불러오거나 새로 고칠 때, **Sync → Refresh status**를 누를 때 생성되며, 두 경우 모두 볼륨에서 사라진 모델의 placeholder도 정리합니다. Modal로 프롬프트를 보낼 때 `modal-` 접두사가 자동으로 제거되어 클라우드 GPU가 실제 파일을 불러옵니다. placeholder는 빈 파일이라 **Modal ON** 상태에서만 동작합니다. Local 모드에서는 실제 로컬 모델 파일을 사용하세요.
 
 ### GPU 옵션
 
