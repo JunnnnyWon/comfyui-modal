@@ -177,6 +177,29 @@ Restart ComfyUI. If `comfyapp.py` changed, the new version deploys automatically
 
 ### Known issues & fixes
 
+#### `ModuleNotFoundError: No module named 'workflow_inputs'` on Sync / upload
+
+**Symptom**
+Clicking **Sync → Refresh status**, syncing models or custom nodes fails, and the Modal logs show:
+```
+File "/root/comfyapp.py", line 13, in <module>
+    from workflow_inputs import stage_remote_input_images
+ModuleNotFoundError: No module named 'workflow_inputs'
+```
+
+**Cause**
+In v2.0.0–v2.0.2 the Sync and upload functions ran in images that did not include `workflow_inputs.py`, while `comfyapp.py` imported it at module level.
+
+**Fix**
+Fixed in v2.0.3. Update the node and restart ComfyUI. The version change triggers an automatic re-deploy (or click **↑ Deploy**):
+```bash
+cd /path/to/ComfyUI/custom_nodes/comfyui-modal
+git pull
+```
+Changing `VOLUME_NAME` is not needed and does not fix this error.
+
+---
+
 #### Windows: `cp949` codec error during deploy
 
 **Symptom**

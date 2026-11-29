@@ -6,16 +6,21 @@ import uuid
 import os
 import modal
 
+# Keep the node directory importable so `add_local_python_source("workflow_inputs")`
+# can locate the module when `modal deploy` runs locally.
 _NODE_DIR = os.path.dirname(os.path.abspath(__file__))
 if _NODE_DIR not in sys.path:
     sys.path.insert(0, _NODE_DIR)
 
-from workflow_inputs import stage_remote_input_images
+# NOTE: Do not import local helper modules (e.g. workflow_inputs) at module level.
+# Modal imports this file in every container, so a top-level import fails in any
+# container whose image does not ship that module (see issue #20). Import inside
+# the function that needs it instead.
 
-# Bump this version whenever comfyapp.py changes.
-# The custom node compares this against the last deployed version
-# and re-runs `modal deploy` only when the version changes.
-COMFYAPP_VERSION = "2.0.2"
+# Bump this version whenever comfyapp.py (or a module it ships, like
+# workflow_inputs.py) changes. The custom node compares this against the last
+# deployed version and re-runs `modal deploy` only when the version changes.
+COMFYAPP_VERSION = "2.0.3"
 
 APP_NAME = "comfyui"
 VOLUME_NAME = "comfyui-models"
@@ -49,6 +54,12 @@ image = (
 download_image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install("httpx>=0.27.0")
+    .add_local_python_source("workflow_inputs")
+)
+
+# Lightweight image for volume utility functions (sync, status, uploads).
+util_image = (
+    modal.Image.debian_slim(python_version="3.11")
     .add_local_python_source("workflow_inputs")
 )
 
@@ -129,7 +140,7 @@ def batch_download_models(items: list, hf_token: str = "") -> list:
 
 
 @app.function(
-    image=modal.Image.debian_slim(python_version="3.11"),
+    image=util_image,
     cpu=2,
     memory=4096,
     timeout=1800,
@@ -192,7 +203,7 @@ def sync_custom_nodes_to_volume(archive_data: bytes) -> dict:
 
 
 @app.function(
-    image=modal.Image.debian_slim(python_version="3.11"),
+    image=util_image,
     cpu=1,
     memory=512,
     timeout=60,
@@ -228,7 +239,7 @@ def get_volume_status() -> dict:
 
 
 @app.function(
-    image=modal.Image.debian_slim(python_version="3.11"),
+    image=util_image,
     cpu=2,
     memory=4096,
     timeout=1800,
@@ -250,7 +261,7 @@ def upload_model_to_volume(file_data: bytes, folder: str, filename: str) -> dict
 
 
 @app.function(
-    image=modal.Image.debian_slim(python_version="3.11"),
+    image=util_image,
     cpu=2,
     memory=4096,
     timeout=3600,
@@ -353,6 +364,8 @@ class _ComfyAPIMixin:
         from pathlib import Path
 
         if input_images:
+            from workflow_inputs import stage_remote_input_images
+
             stage_remote_input_images(
                 Path("/root/comfy/ComfyUI/input"),
                 input_images,
