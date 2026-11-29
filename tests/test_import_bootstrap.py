@@ -5,6 +5,8 @@ import pathlib
 import sys
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 
 def _load_module_without_repo_path(
     module_filename: str,
@@ -28,7 +30,7 @@ def _load_module_without_repo_path(
     return module
 
 
-def test_init_bootstraps_repo_path_before_importing_workflow_inputs() -> None:
+def _load_init_module() -> ModuleType:
     aiohttp_module = ModuleType("aiohttp")
     aiohttp_module.web = SimpleNamespace(
         Request=object,
@@ -57,9 +59,34 @@ def test_init_bootstraps_repo_path_before_importing_workflow_inputs() -> None:
         setattr(modal_client, name, lambda *_args, **_kwargs: None)
     sys.modules["modal_client"] = modal_client
 
-    loaded = _load_module_without_repo_path("__init__.py", "comfyui_modal_import_test")
+    return _load_module_without_repo_path("__init__.py", "comfyui_modal_import_test")
+
+
+def test_init_bootstraps_repo_path_before_importing_workflow_inputs(
+    started_threads: list,
+) -> None:
+    loaded = _load_init_module()
 
     assert loaded._NODE_DIR in sys.path
+    assert started_threads == []
+
+
+def test_auto_deploy_guard_controls_deploy_thread(
+    started_threads: list,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaded = _load_init_module()
+    monkeypatch.setattr(loaded, "_get_comfyapp_version", lambda: "new")
+    monkeypatch.setattr(loaded, "_get_deployed_version", lambda: "old")
+
+    loaded._maybe_auto_deploy()
+    assert started_threads == []
+
+    # Without the guard, a version mismatch starts the deploy thread. The no-op
+    # Thread records it instead of running `modal deploy`.
+    monkeypatch.delenv("COMFYUI_MODAL_NO_AUTODEPLOY")
+    loaded._maybe_auto_deploy()
+    assert [t.target for t in started_threads] == [loaded._run_deploy_background]
 
 
 def test_comfyapp_bootstraps_repo_path_before_importing_workflow_inputs() -> None:

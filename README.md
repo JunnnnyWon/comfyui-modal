@@ -146,6 +146,8 @@ The Modal app re-deploys automatically when `COMFYAPP_VERSION` in `comfyapp.py` 
 
 To force a manual re-deploy at any time, click **↑ Deploy** in the sidebar.
 
+To turn off the automatic deploy on startup, set `COMFYUI_MODAL_NO_AUTODEPLOY=1` before launching ComfyUI. The test suite sets this so `pytest` never deploys.
+
 ---
 
 ## Updating

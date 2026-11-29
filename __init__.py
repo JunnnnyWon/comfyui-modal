@@ -197,7 +197,19 @@ def _run_deploy_background():
         _deploy_status = {"state": "error", "message": str(e), "details": str(e)}
         print(f"[comfyui-modal] Deploy error: {e}")
 
+_NO_AUTODEPLOY_ENV = "COMFYUI_MODAL_NO_AUTODEPLOY"
+
+
+def _auto_deploy_disabled() -> bool:
+    return os.environ.get(_NO_AUTODEPLOY_ENV, "").strip().lower() in ("1", "true", "yes")
+
+
 def _maybe_auto_deploy():
+    if _auto_deploy_disabled():
+        _deploy_status["message"] = f"Auto-deploy disabled by {_NO_AUTODEPLOY_ENV}"
+        print(f"[comfyui-modal] {_NO_AUTODEPLOY_ENV} is set — skipping auto-deploy")
+        return
+
     current_version = _get_comfyapp_version()
     deployed_version = _get_deployed_version()
 
