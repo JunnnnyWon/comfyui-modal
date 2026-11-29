@@ -20,7 +20,7 @@ if _NODE_DIR not in sys.path:
 # Bump this version whenever comfyapp.py (or a module it ships, like
 # workflow_inputs.py) changes. The custom node compares this against the last
 # deployed version and re-runs `modal deploy` only when the version changes.
-COMFYAPP_VERSION = "2.0.4"
+COMFYAPP_VERSION = "2.0.3"
 
 APP_NAME = "comfyui"
 VOLUME_NAME = "comfyui-models"

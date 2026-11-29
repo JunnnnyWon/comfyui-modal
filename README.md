@@ -121,7 +121,7 @@ Models are stored in a Modal Volume (`comfyui-models`), not locally.
 
 | Action | How |
 |--------|-----|
-| **View models** | Models section in the sidebar. Since v2.0.4 the list is read by a small CPU-only Modal function, so loading or refreshing it no longer wakes a GPU container |
+| **View models** | Models section in the sidebar. Since v2.0.3 the list is read by a small CPU-only Modal function, so loading or refreshing it no longer wakes a GPU container |
 | **Download a model** | Paste URL + filename in Add Model, click Download |
 | **Delete a model** | Click ✕ next to any model |
 | **Use a cloud model in nodes** | Pick `modal-<filename>` in the node dropdown. These zero-byte placeholders are created automatically (see below) |
