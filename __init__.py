@@ -17,6 +17,14 @@ if _NODE_DIR not in sys.path:
     sys.path.insert(0, _NODE_DIR)
 
 from workflow_inputs import prepare_local_workflow_inputs
+from model_placeholders import (
+    collect_placeholder_names,
+    create_placeholder,
+    local_reference,
+    remove_placeholder,
+    strip_placeholder_prefixes,
+    sync_placeholders,
+)
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
@@ -197,7 +205,19 @@ def _run_deploy_background():
         _deploy_status = {"state": "error", "message": str(e), "details": str(e)}
         print(f"[comfyui-modal] Deploy error: {e}")
 
+_NO_AUTODEPLOY_ENV = "COMFYUI_MODAL_NO_AUTODEPLOY"
+
+
+def _auto_deploy_disabled() -> bool:
+    return os.environ.get(_NO_AUTODEPLOY_ENV, "").strip().lower() in ("1", "true", "yes")
+
+
 def _maybe_auto_deploy():
+    if _auto_deploy_disabled():
+        _deploy_status["message"] = f"Auto-deploy disabled by {_NO_AUTODEPLOY_ENV}"
+        print(f"[comfyui-modal] {_NO_AUTODEPLOY_ENV} is set — skipping auto-deploy")
+        return
+
     current_version = _get_comfyapp_version()
     deployed_version = _get_deployed_version()
 
@@ -222,7 +242,7 @@ except Exception as e:
 
 try:
     import modal as _modal_pkg
-    from modal_client import run_prompt, get_object_info, health_check, download_model, batch_download_models, list_models, delete_model, set_gpu, get_gpu, sync_custom_nodes, get_sync_status, upload_model_to_volume, upload_model_chunk, clear_cache
+    from modal_client import run_prompt, get_object_info, health_check, download_model, batch_download_models, delete_model, set_gpu, get_gpu, sync_custom_nodes, get_sync_status, upload_model_to_volume, upload_model_chunk, clear_cache
     _modal_available = True
     _maybe_auto_deploy()
 except ImportError:
@@ -238,7 +258,6 @@ except ImportError:
     def health_check(*a, **kw): raise RuntimeError("modal not installed")
     def download_model(*a, **kw): raise RuntimeError("modal not installed")
     def batch_download_models(*a, **kw): raise RuntimeError("modal not installed")
-    def list_models(*a, **kw): raise RuntimeError("modal not installed")
     def delete_model(*a, **kw): raise RuntimeError("modal not installed")
     def sync_custom_nodes(*a, **kw): raise RuntimeError("modal not installed")
     def get_sync_status(*a, **kw): raise RuntimeError("modal not installed")
@@ -248,6 +267,74 @@ except ImportError:
     def get_gpu(): return "a10g"
 
 _COMFYUI_ROOT = os.path.dirname(os.path.dirname(_NODE_DIR))
+
+# Use ComfyUI's own models directory (honours --base-directory) when available.
+try:
+    import folder_paths as _folder_paths
+    _MODELS_ROOT = _folder_paths.models_dir
+except Exception:
+    _MODELS_ROOT = os.path.join(_COMFYUI_ROOT, "models")
+
+# Sections of the sidebar Models panel; keys must match FOLDERS in
+# web/modal-settings.js. "checkpoints" also lists diffusion_models/ and unet/
+# files, and each file keeps its real "folder" so inject/delete use the right path.
+_MODELS_PANEL_SECTIONS = {
+    "checkpoints": ("checkpoints", "diffusion_models", "unet"),
+    "loras": ("loras",),
+    "vae": ("vae",),
+    "controlnet": ("controlnet",),
+    "upscale_models": ("upscale_models",),
+    "embeddings": ("embeddings",),
+    "clip": ("clip",),
+    "text_encoders": ("text_encoders",),
+}
+
+
+def _group_models_for_panel(remote_models: list) -> dict:
+    """Group a get_volume_status model listing into the Models panel sections."""
+    by_folder: dict = {}
+    for m in remote_models:
+        if not isinstance(m, dict):
+            continue
+        folder, name = m.get("folder"), m.get("name")
+        if isinstance(folder, str) and isinstance(name, str):
+            by_folder.setdefault(folder, []).append(
+                {"name": name, "size": m.get("size", 0), "folder": folder}
+            )
+    return {
+        section: [
+            f
+            for folder in folders
+            for f in sorted(by_folder.get(folder, []), key=lambda f: f["name"])
+        ]
+        for section, folders in _MODELS_PANEL_SECTIONS.items()
+    }
+
+
+def _sync_placeholders_safe(remote_models: list, folders=None):
+    """Sync local modal- placeholders; never fails the calling request."""
+    try:
+        result = sync_placeholders(Path(_MODELS_ROOT), remote_models, folders)
+    except OSError as e:
+        print(f"[comfyui-modal] Warning: placeholder sync failed: {e}")
+        return None
+    if result.changed:
+        print(f"[comfyui-modal] Placeholders: +{len(result.created)} created, -{len(result.removed)} removed")
+    return result
+
+
+def _create_placeholder_safe(folder: str, filename: str) -> None:
+    try:
+        create_placeholder(Path(_MODELS_ROOT), folder, filename)
+    except OSError as e:
+        print(f"[comfyui-modal] Warning: could not create placeholder for {folder}/{filename}: {e}")
+
+
+def _remove_placeholder_safe(folder: str, filename: str) -> None:
+    try:
+        remove_placeholder(Path(_MODELS_ROOT), folder, filename)
+    except OSError as e:
+        print(f"[comfyui-modal] Warning: could not remove placeholder for {folder}/{filename}: {e}")
 
 _MODAL_TOML_PATH = os.path.expanduser("~/.modal.toml")
 _HF_TOKEN_PATH = os.path.join(os.path.dirname(__file__), ".hf_token")
@@ -351,8 +438,13 @@ async def _execute_job(item: tuple, item_id: int):
     success = False
     outputs = {}
     try:
-        prepared_inputs = prepare_local_workflow_inputs(
+        # Placeholders appear in dropdowns as modal-<name>; Modal has the real <name>.
+        remote_workflow = strip_placeholder_prefixes(
             workflow,
+            collect_placeholder_names(Path(_MODELS_ROOT)),
+        )
+        prepared_inputs = prepare_local_workflow_inputs(
+            remote_workflow,
             Path(_COMFYUI_ROOT),
         )
         for missing_file in prepared_inputs.missing_files:
@@ -503,6 +595,9 @@ if _server:
                 return web.json_response({"status": "error", "message": "each item needs url and filename"}, status=400)
         try:
             results = await batch_download_models(items, hf_token=_read_hf_token())
+            for it, res in zip(items, results):
+                if isinstance(res, dict) and res.get("status") == "ok":
+                    _create_placeholder_safe(it.get("save_path", "checkpoints"), it["filename"])
             return web.json_response({"status": "ok", "results": results})
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=500)
@@ -522,6 +617,7 @@ if _server:
 
         try:
             result = await download_model(url=url, filename=filename, save_path=save_path, hf_token=_read_hf_token())
+            _create_placeholder_safe(save_path, filename)
             return web.json_response({"status": "ok", **result})
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=500)
@@ -606,11 +702,42 @@ if _server:
 
     @_server.routes.get("/comfymodal/models")
     async def modal_list_models(request: web.Request) -> web.Response:
+        # get_volume_status is a CPU-only Modal function, so this never wakes a GPU container.
         try:
-            result = await list_models()
-            return web.json_response(result)
+            remote = await get_sync_status()
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=503)
+
+        remote_models = remote.get("models", []) if isinstance(remote, dict) else []
+        # The listing covers every folder on the volume, so prune stale placeholders everywhere.
+        sync = _sync_placeholders_safe(remote_models)
+        result = _group_models_for_panel(remote_models)
+        models_root = Path(_MODELS_ROOT)
+        for files in result.values():
+            for f in files:
+                f["local"] = local_reference(models_root, f["folder"], f["name"])
+        result["_placeholders"] = {"changed": bool(sync and sync.changed)}
+        return web.json_response(result)
+
+    @_server.routes.post("/comfymodal/models/inject")
+    async def modal_inject_placeholder(request: web.Request) -> web.Response:
+        """Create a local modal-<filename> placeholder so node dropdowns list the model."""
+        body = await request.json()
+        folder = body.get("folder", "")
+        filename = body.get("filename", "")
+        models_root = Path(_MODELS_ROOT)
+        if local_reference(models_root, folder, filename) == "file":
+            return web.json_response({"status": "ok", "local": "file", "name": filename})
+        try:
+            dest = create_placeholder(models_root, folder, filename)
+        except OSError as e:
+            return web.json_response({"status": "error", "message": str(e)}, status=500)
+        if dest is None:
+            return web.json_response(
+                {"status": "error", "message": f"Cannot create a placeholder for {folder}/{filename}"},
+                status=400,
+            )
+        return web.json_response({"status": "ok", "local": "placeholder", "name": dest.name})
 
     @_server.routes.delete("/comfymodal/models/{folder}/{filename}")
     async def modal_delete_model(request: web.Request) -> web.Response:
@@ -620,6 +747,8 @@ if _server:
             return web.json_response({"status": "error", "message": "folder and filename required"}, status=400)
         try:
             result = await delete_model(folder=folder, filename=filename)
+            if isinstance(result, dict) and result.get("status") == "ok":
+                _remove_placeholder_safe(folder, filename)
             return web.json_response(result)
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=500)
@@ -633,8 +762,11 @@ if _server:
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=503)
 
+        # get_volume_status lists every folder, so stale placeholders can be pruned everywhere.
+        placeholder_sync = _sync_placeholders_safe(remote.get("models", []))
+
         # Scan local models
-        models_root = os.path.join(_COMFYUI_ROOT, "models")
+        models_root = _MODELS_ROOT
         local_models = []
         if os.path.isdir(models_root):
             for folder in os.listdir(models_root):
@@ -684,6 +816,10 @@ if _server:
                 "synced": synced_cn,
                 "pending": pending_cn,
             },
+            "placeholders": {
+                "created": list(placeholder_sync.created) if placeholder_sync else [],
+                "removed": list(placeholder_sync.removed) if placeholder_sync else [],
+            },
         })
 
     @_server.routes.post("/comfymodal/sync/models")
@@ -699,7 +835,7 @@ if _server:
         remote_model_keys = {f"{m['folder']}/{m['name']}" for m in remote.get("models", [])}
 
         # Scan local models
-        models_root = os.path.join(_COMFYUI_ROOT, "models")
+        models_root = _MODELS_ROOT
         to_upload = []
         if os.path.isdir(models_root):
             for folder in os.listdir(models_root):
@@ -792,4 +928,4 @@ if _server:
         except Exception as e:
             return web.json_response({"status": "error", "message": str(e)}, status=500)
 
-    print("[comfyui-modal] Routes registered: /comfymodal/prompt, /comfymodal/model/install, /comfymodal/models/batch-install, /comfymodal/health, /comfymodal/object_info, /comfymodal/cancel/{id}, /comfymodal/models, /comfymodal/sync/status, /comfymodal/sync/models, /comfymodal/sync/custom-nodes")
+    print("[comfyui-modal] Routes registered: /comfymodal/prompt, /comfymodal/model/install, /comfymodal/models/batch-install, /comfymodal/health, /comfymodal/object_info, /comfymodal/cancel/{id}, /comfymodal/models, /comfymodal/models/inject, /comfymodal/sync/status, /comfymodal/sync/models, /comfymodal/sync/custom-nodes")

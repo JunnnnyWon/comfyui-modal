@@ -315,6 +315,19 @@ function showToast(message, type) {
   setTimeout(() => { toast.remove(); }, 2100);
 }
 
+// Re-read node definitions so new/removed modal- placeholders show up in dropdowns.
+async function refreshNodeDropdowns() {
+  try {
+    if (typeof app.refreshComboInNodes === "function") {
+      await app.refreshComboInNodes();
+    } else {
+      app.extensionManager?.command?.execute?.("Comfy.RefreshNodeDefinitions");
+    }
+  } catch (e) {
+    console.warn("[comfyui-modal] Could not refresh node dropdowns:", e);
+  }
+}
+
 // --- Utility ---
 function fmtSize(bytes) {
   if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(2) + " GB";
@@ -421,6 +434,7 @@ async function loadModels() {
     if (!resp.ok) throw new Error(resp.status);
     const data = await resp.json();
     renderModelList(data);
+    if (data._placeholders?.changed) await refreshNodeDropdowns();
   } catch (e) {
     modelListEl.innerHTML = "";
     const errDiv = document.createElement("div");
@@ -484,6 +498,48 @@ function renderModelList(data) {
         row.appendChild(size);
       }
 
+      // Local reference button: a zero-byte modal-<name> file makes the model
+      // appear in node dropdowns. Green = already visible locally.
+      const injectBtn = document.createElement("button");
+      const setInjectState = (local) => {
+        const referenced = local === "placeholder" || local === "file";
+        injectBtn.textContent = referenced ? "✓L" : "⬇L";
+        injectBtn.disabled = referenced;
+        injectBtn.title = local === "file"
+          ? "A local copy exists - already visible in node dropdowns"
+          : local === "placeholder"
+            ? `Visible in node dropdowns as modal-${file.name}`
+            : "Create a local placeholder (modal-" + file.name + ") so node dropdowns list this cloud model";
+        injectBtn.style.cssText = `
+          background: transparent; border: 1px solid ${referenced ? "#3a5" : "#557"};
+          color: ${referenced ? "#3a3" : "#99b"};
+          padding: 0 5px; height: 20px; border-radius: 3px;
+          cursor: ${referenced ? "default" : "pointer"};
+          font-size: 10px; flex-shrink: 0; line-height: 1;
+        `;
+      };
+      setInjectState(file.local ?? null);
+      injectBtn.onclick = async () => {
+        injectBtn.disabled = true;
+        injectBtn.textContent = "…";
+        try {
+          const r = await api.fetchApi(`${MODAL_PREFIX}/models/inject`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ folder: file.folder ?? folder, filename: file.name }),
+          });
+          const result = await r.json();
+          if (result.status !== "ok") throw new Error(result.message || `HTTP ${r.status}`);
+          setInjectState(result.local);
+          await refreshNodeDropdowns();
+          showToast(`Added to dropdowns as ${result.name}`, "success");
+        } catch (e) {
+          setInjectState(null);
+          showToast(`Placeholder failed: ${e.message}`, "error");
+        }
+      };
+      row.appendChild(injectBtn);
+
       const delBtn = document.createElement("button");
       delBtn.textContent = "\u2715";
       delBtn.title = `Delete ${file.name}`;
@@ -503,6 +559,7 @@ function renderModelList(data) {
           if (result.status === "ok") {
             row.remove();
             showToast("Model deleted", "success");
+            await refreshNodeDropdowns();
           } else {
             alert(`Delete failed: ${result.message}`);
             delBtn.disabled = false;
@@ -1046,6 +1103,8 @@ function buildPanel() {
       `;
       syncCollapsible.updateBadge(pendingModels + pendingCN > 0 ? `${pendingModels + pendingCN}` : "\u2713");
       syncCollapsible.refreshHeight();
+      const ph = data.placeholders || {};
+      if ((ph.created || []).length + (ph.removed || []).length > 0) await refreshNodeDropdowns();
     } catch (e) {
       syncStatusEl.style.color = "#e05050";
       syncStatusEl.textContent = "Error: " + e.message;
@@ -1172,6 +1231,9 @@ function buildPanel() {
         urlInput.value = "";
         filenameInput.value = "";
         await loadModels();
+        // The download route already created the placeholder, so the list
+        // reload reports no change; refresh dropdowns explicitly.
+        await refreshNodeDropdowns();
       } else {
         throw new Error(data.message || "Download failed");
       }
@@ -1277,6 +1339,7 @@ function buildPanel() {
         batchStatusEl.textContent = `Done - ${pending.length} model(s) downloaded.`;
         showToast(`${pending.length} model(s) downloaded!`, "success");
         await loadModels();
+        await refreshNodeDropdowns();
       } else {
         throw new Error(data.message || "Unknown error");
       }

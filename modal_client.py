@@ -94,11 +94,6 @@ async def batch_download_models(items: list, hf_token: str = "") -> list:
 
 
 @_modal_error_handler
-async def list_models() -> dict:
-    return await asyncio.to_thread(lambda: _api().list_models.remote())
-
-
-@_modal_error_handler
 async def delete_model(folder: str, filename: str) -> dict:
     return await asyncio.to_thread(
         lambda: _api().delete_model.remote(folder=folder, filename=filename),

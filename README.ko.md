@@ -121,10 +121,13 @@ Modal 앱이 백그라운드에서 자동으로 배포됩니다. 진행 상황�
 
 | 작업 | 방법 |
 |------|------|
-| **모델 목록 보기** | 사이드바 Models 섹션 |
+| **모델 목록 보기** | 사이드바 Models 섹션. v2.0.3부터는 CPU 전용의 작은 Modal 함수가 목록을 읽으므로, 목록을 불러오거나 새로 고쳐도 GPU 컨테이너가 깨어나지 않습니다 |
 | **모델 다운로드** | Add Model에 URL + 파일명 입력 후 Download 클릭 |
 | **모델 삭제** | 모델 옆 ✕ 버튼 클릭 |
-| **로컬 플레이스홀더 생성** | ⬇L 클릭 — ComfyUI 노드에서 참조할 수 있도록 로컬에 `modal-<파일명>` 빈 파일 생성 |
+| **클라우드 모델을 노드에서 사용** | 노드 드롭다운에서 `modal-<파일명>` 선택. 0바이트 placeholder는 자동으로 생성됩니다(아래 참고) |
+| **placeholder 수동 생성** | 모델 옆 ⬇L 클릭. ✓L은 이미 드롭다운에 보인다는 뜻입니다 |
+
+**Placeholder.** ComfyUI는 디스크에 있는 모델 파일만 목록에 보여 주므로, Modal 볼륨의 모델마다 로컬 `models/`의 같은 폴더에 빈 `modal-<파일명>` 파일을 만듭니다. 다운로드 직후, Models 목록을 불러오거나 새로 고칠 때, **Sync → Refresh status**를 누를 때 생성되며, 두 경우 모두 볼륨에서 사라진 모델의 placeholder도 정리합니다. Modal로 프롬프트를 보낼 때 `modal-` 접두사가 자동으로 제거되어 클라우드 GPU가 실제 파일을 불러옵니다. placeholder는 빈 파일이라 **Modal ON** 상태에서만 동작합니다. Local 모드에서는 실제 로컬 모델 파일을 사용하세요.
 
 ### GPU 옵션
 
@@ -145,6 +148,8 @@ Modal 앱이 백그라운드에서 자동으로 배포됩니다. 진행 상황�
 `comfyapp.py`의 `COMFYAPP_VERSION`이 변경되면 (예: git pull 이후) ComfyUI 재시작 시 자동으로 재배포됩니다.
 
 언제든 수동으로 재배포하려면 사이드바의 **↑ Deploy** 버튼을 클릭하세요.
+
+시작 시 자동 배포를 끄려면 ComfyUI 실행 전에 `COMFYUI_MODAL_NO_AUTODEPLOY=1`을 설정하세요. 테스트 스위트는 이 값을 설정하므로 `pytest`가 배포를 실행하지 않습니다.
 
 ---
 
@@ -170,12 +175,35 @@ ComfyUI를 재시작하세요. `comfyapp.py`가 변경되었다면 시작 시 �
 | **배포 타임아웃** | ↑ Deploy 버튼으로 재시도 |
 | **Models에 503 표시** | 아직 배포 전 — ↑ Deploy 클릭 |
 | **프롬프트가 Modal로 가지 않음** | 사이드바 Modal ON 토글 확인 |
-| **노드 드롭다운에 모델이 안 보임** | 모델 옆 ⬇L 클릭, 또는 재다운로드 — placeholder가 자동 생성됨 |
+| **노드 드롭다운에 모델이 안 보임** | Models 목록의 ↺ Refresh(또는 모델 옆 ⬇L)를 누른 뒤 `modal-<파일명>`을 찾으세요 |
 | **unet_name 드롭다운이 비어있음** | Add Model로 모델 다운로드 — `unet` 폴더 지원 |
 
 ---
 
 ### 알려진 문제 및 해결
+
+#### Sync / 업로드 시 `ModuleNotFoundError: No module named 'workflow_inputs'`
+
+**증상**
+**Sync → Refresh status**를 누르거나 모델·커스텀 노드를 동기화하면 실패하고, Modal 로그에 다음이 찍힙니다:
+```
+File "/root/comfyapp.py", line 13, in <module>
+    from workflow_inputs import stage_remote_input_images
+ModuleNotFoundError: No module named 'workflow_inputs'
+```
+
+**원인**
+v2.0.0~v2.0.2에서는 Sync·업로드 함수가 `workflow_inputs.py`가 없는 이미지에서 실행됐는데, `comfyapp.py`가 이 모듈을 최상단에서 import하고 있었습니다.
+
+**해결**
+v2.0.3에서 수정됐습니다. 노드를 업데이트하고 ComfyUI를 재시작하면 버전 변경으로 자동 재배포됩니다(또는 **↑ Deploy** 클릭):
+```bash
+cd /path/to/ComfyUI/custom_nodes/comfyui-modal
+git pull
+```
+`VOLUME_NAME`을 바꿀 필요는 없으며, 바꿔도 이 오류는 해결되지 않습니다.
+
+---
 
 #### Windows: 배포 중 `cp949` 코덱 오류
 
@@ -243,9 +271,9 @@ URL에 `https://`가 없는 채로 전송됐습니다.
 Modal Volume의 모델은 클라우드에 저장됩니다. ComfyUI의 로컬 파일 스캐너가 이를 인식하지 못합니다.
 
 **해결**
-다운로드 완료 후 로컬 `models/` 디렉토리에 빈 placeholder 파일(`modal-<파일명>`)이 자동으로 생성됩니다. 이 파일 덕분에 ComfyUI 드롭다운에 모델이 표시됩니다.
+v2.0.3에서 수정됐습니다(v2.0.0~v2.0.2에서는 placeholder가 생성되지 않았습니다). 다운로드 직후와 Models 목록을 불러올 때마다 로컬 `models/` 디렉토리에 빈 placeholder 파일(`modal-<파일명>`)이 생성됩니다. 노드에서 `modal-<파일명>` 항목을 선택하세요.
 
-placeholder가 없으면 Models 목록에서 해당 모델 옆 **⬇L** 버튼을 클릭해 수동으로 생성하세요.
+placeholder가 없으면 Models 목록에서 해당 모델 옆 **⬇L** 버튼을 클릭해 수동으로 생성하세요. 생성·삭제 대상은 빈 `modal-*` 파일뿐이라 실제 모델 파일은 건드리지 않습니다.
 
 ---
 

@@ -121,10 +121,13 @@ Models are stored in a Modal Volume (`comfyui-models`), not locally.
 
 | Action | How |
 |--------|-----|
-| **View models** | Models section in the sidebar |
+| **View models** | Models section in the sidebar. Since v2.0.3 the list is read by a small CPU-only Modal function, so loading or refreshing it no longer wakes a GPU container |
 | **Download a model** | Paste URL + filename in Add Model, click Download |
 | **Delete a model** | Click ✕ next to any model |
-| **Inject as local placeholder** | Click ⬇L — creates a zero-byte `modal-<filename>` locally so ComfyUI nodes can reference it |
+| **Use a cloud model in nodes** | Pick `modal-<filename>` in the node dropdown. These zero-byte placeholders are created automatically (see below) |
+| **Create a placeholder manually** | Click ⬇L next to the model. ✓L means it is already visible in dropdowns |
+
+**Placeholders.** ComfyUI only lists model files it can see on disk, so for each model on the Modal volume the node creates an empty `modal-<filename>` file in the matching local `models/` folder. This happens after a download, whenever the Models list loads or refreshes, and on **Sync → Refresh status**. Both listings also remove placeholders for models that are gone from the volume. When a prompt is sent to Modal, the `modal-` prefix is removed so the cloud GPU loads the real file. Placeholders are empty, so they only work with **Modal ON**. In Local mode, use a real local copy of the model.
 
 ### GPU options
 
@@ -145,6 +148,8 @@ Toggle **Modal ON → Local** in the sidebar to bypass Modal and run generations
 The Modal app re-deploys automatically when `COMFYAPP_VERSION` in `comfyapp.py` changes (e.g. after a git pull).
 
 To force a manual re-deploy at any time, click **↑ Deploy** in the sidebar.
+
+To turn off the automatic deploy on startup, set `COMFYUI_MODAL_NO_AUTODEPLOY=1` before launching ComfyUI. The test suite sets this so `pytest` never deploys.
 
 ---
 
@@ -170,12 +175,35 @@ Restart ComfyUI. If `comfyapp.py` changed, the new version deploys automatically
 | **Deploy timed out** | Click ↑ Deploy to retry |
 | **503 on Models** | App not deployed yet — click ↑ Deploy |
 | **Prompts not going to Modal** | Check the Modal ON toggle in the sidebar |
-| **Model not showing in node dropdowns** | Click ⬇L next to the model, or re-download — placeholder is now auto-created |
+| **Model not showing in node dropdowns** | Click ↺ Refresh in the Models list (or ⬇L next to the model), then look for `modal-<filename>` |
 | **unet_name dropdown empty** | Download the model via Add Model — `unet` folder is supported |
 
 ---
 
 ### Known issues & fixes
+
+#### `ModuleNotFoundError: No module named 'workflow_inputs'` on Sync / upload
+
+**Symptom**
+Clicking **Sync → Refresh status**, syncing models or custom nodes fails, and the Modal logs show:
+```
+File "/root/comfyapp.py", line 13, in <module>
+    from workflow_inputs import stage_remote_input_images
+ModuleNotFoundError: No module named 'workflow_inputs'
+```
+
+**Cause**
+In v2.0.0–v2.0.2 the Sync and upload functions ran in images that did not include `workflow_inputs.py`, while `comfyapp.py` imported it at module level.
+
+**Fix**
+Fixed in v2.0.3. Update the node and restart ComfyUI. The version change triggers an automatic re-deploy (or click **↑ Deploy**):
+```bash
+cd /path/to/ComfyUI/custom_nodes/comfyui-modal
+git pull
+```
+Changing `VOLUME_NAME` is not needed and does not fix this error.
+
+---
 
 #### Windows: `cp949` codec error during deploy
 
@@ -243,9 +271,9 @@ Already patched. The URL field now auto-prepends `https://` if missing. Update t
 Modal Volume models are stored in the cloud. ComfyUI's local file scanner cannot see them.
 
 **Fix**
-A zero-byte placeholder file (`modal-<filename>`) is automatically created in the local `models/` directory after each download. This makes the model appear in ComfyUI dropdowns.
+Fixed in v2.0.3 (placeholders were missing in v2.0.0–v2.0.2). A zero-byte placeholder file (`modal-<filename>`) is created in the local `models/` directory after each download and whenever the Models list loads. Select the `modal-<filename>` entry in the node.
 
-If a placeholder is missing, click **⬇L** next to the model in the Models list to create it manually.
+If a placeholder is missing, click **⬇L** next to the model in the Models list to create it manually. Only empty `modal-*` files are ever created or removed, so real model files are never touched.
 
 ---
 
