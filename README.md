@@ -129,6 +129,21 @@ Models are stored in a Modal Volume (`comfyui-models`), not locally.
 
 **Placeholders.** ComfyUI only lists model files it can see on disk, so for each model on the Modal volume the node creates an empty `modal-<filename>` file in the matching local `models/` folder. This happens after a download, whenever the Models list loads or refreshes, and on **Sync → Refresh status**. Both listings also remove placeholders for models that are gone from the volume. When a prompt is sent to Modal, the `modal-` prefix is removed so the cloud GPU loads the real file. Placeholders are empty, so they only work with **Modal ON**. In Local mode, use a real local copy of the model.
 
+### Automatic preflight and sync (v2.1.0)
+
+With Modal ON, queueing a generation first checks the models and custom nodes the workflow needs, before any GPU container is started. The check uses a CPU-only Modal function, so it costs no GPU time.
+
+| Situation | What happens |
+|-----------|--------------|
+| **Model exists only locally** | It is uploaded to the Modal volume before the run. Sub-folders (`loras/sdxl/...`) are kept |
+| **Model exists nowhere** | The prompt is rejected at once and the node is marked with an error. If the workflow carries a download URL, you are asked whether to download it straight to Modal |
+| **Custom node missing on Modal, or changed locally** | Only the nodes this workflow uses are uploaded, and the remote ComfyUI restarts to load them |
+| **Node not installed locally** | The prompt is rejected at once. Install the node locally first |
+
+Upload progress is shown in the banner at the top of the sidebar. If the Modal status cannot be read (for example before the first deploy), the check is skipped and the prompt is sent as before.
+
+**Sync Custom Nodes** now uploads only the nodes that changed and removes from Modal the nodes you deleted locally. This plugin itself and `.hf_token` / `.env` files are never sent to Modal.
+
 ### GPU options
 
 | GPU | VRAM | Best for |

@@ -17,6 +17,21 @@ if _NODE_DIR not in sys.path:
     sys.path.insert(0, _NODE_DIR)
 
 from workflow_inputs import prepare_local_workflow_inputs
+from custom_node_sync import (
+    build_archive,
+    fingerprint_entries,
+    list_local_entries,
+    plan_sync,
+)
+from preflight import (
+    extract_model_urls,
+    missing_model_downloads,
+    missing_model_node_errors,
+    missing_node_error,
+    plan_models,
+    remote_model_keys,
+    validation_error,
+)
 from model_placeholders import (
     collect_placeholder_names,
     create_placeholder,
@@ -336,6 +351,298 @@ def _remove_placeholder_safe(folder: str, filename: str) -> None:
     except OSError as e:
         print(f"[comfyui-modal] Warning: could not remove placeholder for {folder}/{filename}: {e}")
 
+
+# ---------------------------------------------------------------------------
+# Preflight: check a workflow against the Modal volumes before sending it.
+# ---------------------------------------------------------------------------
+
+_SELF_NODE_NAME = os.path.basename(_NODE_DIR)
+_MODEL_UPLOAD_CHUNK = 100 * 1024 * 1024
+_REMOTE_STATUS_MAX_AGE = 20.0
+_REMOTE_STATUS_TIMEOUT = 30.0
+_remote_status_cache = {"at": 0.0, "value": None}
+
+
+def _custom_nodes_root() -> Path:
+    return Path(_COMFYUI_ROOT) / "custom_nodes"
+
+
+def _invalidate_remote_status() -> None:
+    _remote_status_cache["value"] = None
+
+
+async def _remote_status(max_age: float = _REMOTE_STATUS_MAX_AGE):
+    """Volume listing from the CPU-only Modal function, cached briefly.
+
+    Returns ``None`` when it cannot be fetched (not deployed yet, offline…), in
+    which case callers skip the preflight instead of blocking the prompt.
+    """
+    cached = _remote_status_cache["value"]
+    if cached is not None and time.monotonic() - _remote_status_cache["at"] < max_age:
+        return cached
+    try:
+        status = await asyncio.wait_for(get_sync_status(), timeout=_REMOTE_STATUS_TIMEOUT)
+    except Exception as e:
+        print(f"[comfyui-modal] Preflight skipped: could not read Modal volume status: {e}")
+        return None
+    if not isinstance(status, dict):
+        return None
+    _remote_status_cache["value"] = status
+    _remote_status_cache["at"] = time.monotonic()
+    return status
+
+
+def _node_class_mappings():
+    """ComfyUI's registry of node classes, or None outside a ComfyUI process."""
+    try:
+        import nodes as _comfy_nodes
+        mappings = getattr(_comfy_nodes, "NODE_CLASS_MAPPINGS", None)
+    except Exception:
+        return None
+    return mappings if isinstance(mappings, dict) else None
+
+
+def _make_combo_predicate(mappings):
+    """Build ``is_combo`` and ``is_local_option`` from the nodes' INPUT_TYPES."""
+    cache: dict = {}
+
+    def input_types(class_type: str) -> dict:
+        if class_type not in cache:
+            specs: dict = {}
+            cls = mappings.get(class_type) if mappings else None
+            if cls is not None:
+                try:
+                    declared = cls.INPUT_TYPES()
+                except Exception:
+                    declared = {}
+                if isinstance(declared, dict):
+                    for section in ("required", "optional"):
+                        section_specs = declared.get(section)
+                        if isinstance(section_specs, dict):
+                            specs.update(section_specs)
+            cache[class_type] = specs
+        return cache[class_type]
+
+    def options(class_type: str, input_name: str):
+        """The dropdown's values, or None when the input is not a dropdown."""
+        spec = input_types(class_type).get(input_name)
+        if not isinstance(spec, (list, tuple)) or not spec:
+            return None
+        if isinstance(spec[0], (list, tuple)):
+            return spec[0]
+        if spec[0] == "COMBO":
+            config = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
+            declared = config.get("options")
+            return declared if isinstance(declared, (list, tuple)) else ()
+        return None
+
+    def is_combo(class_type: str, input_name: str) -> bool:
+        return options(class_type, input_name) is not None
+
+    def is_local_option(class_type: str, input_name: str, value: str) -> bool:
+        return value in (options(class_type, input_name) or ())
+
+    return is_combo, is_local_option
+
+
+def _model_search_roots() -> list:
+    """Directories ComfyUI searches for model files."""
+    roots: list = []
+    seen: set = set()
+
+    def add(path) -> None:
+        candidate = Path(path)
+        key = str(candidate)
+        if key not in seen and candidate.is_dir():
+            seen.add(key)
+            roots.append(candidate)
+
+    try:
+        import folder_paths as _fp
+        registered = getattr(_fp, "folder_names_and_paths", {})
+        for folder_name, entry in registered.items():
+            if folder_name in ("custom_nodes", "configs"):
+                continue
+            for path in entry[0]:
+                add(path)
+    except Exception:
+        pass
+    models_root = Path(_MODELS_ROOT)
+    try:
+        for child in sorted(models_root.iterdir()):
+            if not child.name.startswith("."):
+                add(child)
+    except OSError:
+        pass
+    return roots
+
+
+def _custom_node_entry(cls, custom_nodes_root: Path):
+    """Name of the custom_nodes/ entry that defines a node class, or None for core nodes."""
+    import inspect
+
+    try:
+        root = custom_nodes_root.resolve()
+        relative = Path(inspect.getfile(cls)).resolve().relative_to(root)
+        if relative.parts:
+            return relative.parts[0]
+    except (TypeError, OSError, ValueError):
+        pass
+    module_name = getattr(cls, "RELATIVE_PYTHON_MODULE", "") or ""
+    if module_name.startswith("custom_nodes."):
+        name = module_name.split(".", 1)[1]
+        if (custom_nodes_root / name).exists():
+            return name
+        if (custom_nodes_root / f"{name}.py").exists():
+            return f"{name}.py"
+    return None
+
+
+class _Preflight:
+    """What has to happen before a workflow can run on Modal."""
+
+    def __init__(self) -> None:
+        self.error = None             # ComfyUI error body; set when the prompt must be rejected
+        self.node_errors: dict = {}   # ComfyUI node_errors
+        self.downloads: list = []     # batch-install items for missing models with a known URL
+        self.model_uploads: tuple = ()
+        self.node_uploads: tuple = ()
+        self.required_nodes: dict = {}  # entry name -> fingerprint the remote must have loaded
+        self.required_models: tuple = ()  # folder/path keys the remote must be able to see
+
+    @property
+    def rejected(self) -> bool:
+        return self.error is not None
+
+    @property
+    def message(self) -> str:
+        if not self.error:
+            return ""
+        parts = [str(self.error.get("message", ""))]
+        for entry in self.node_errors.values():
+            for err in entry.get("errors", []):
+                parts.append(f"{entry.get('class_type', '')}: {err.get('message', '')} ({err.get('details', '')})")
+        return "; ".join(p for p in parts if p)
+
+
+def _compute_preflight(workflow: dict, ui_workflow, status: dict) -> _Preflight:
+    result = _Preflight()
+    mappings = _node_class_mappings()
+
+    # 1. Node types this ComfyUI does not know cannot run anywhere.
+    if mappings is not None:
+        for node_id, node in workflow.items():
+            class_type = node.get("class_type") if isinstance(node, dict) else None
+            if isinstance(class_type, str) and class_type not in mappings:
+                result.error = missing_node_error(str(node_id), class_type)
+                return result
+
+    # 2. Models: upload the ones that exist only locally, reject the ones that exist nowhere.
+    listing = status.get("model_files")
+    if listing is None:
+        listing = status.get("models", [])
+    is_combo, is_local_option = _make_combo_predicate(mappings)
+    plan = plan_models(
+        workflow,
+        remote_model_keys(listing),
+        _model_search_roots(),
+        Path(_MODELS_ROOT),
+        is_combo,
+        is_local_option,
+    )
+    result.model_uploads = plan.uploads
+    result.required_models = plan.required
+    if plan.missing:
+        result.node_errors = missing_model_node_errors(plan.missing)
+        result.downloads = missing_model_downloads(plan.missing, extract_model_urls(ui_workflow))
+        names = ", ".join(sorted({ref.value for ref in plan.missing}))
+        result.error = validation_error(f"Not found locally or on Modal: {names}")
+        return result
+
+    # 3. Custom nodes: the entries this workflow uses must be on the volume, up to date.
+    remote_fingerprints = status.get("custom_node_fingerprints")
+    if mappings is not None and isinstance(remote_fingerprints, dict):
+        root = _custom_nodes_root()
+        needed: set = set()
+        for node in workflow.values():
+            class_type = node.get("class_type") if isinstance(node, dict) else None
+            cls = mappings.get(class_type) if isinstance(class_type, str) else None
+            if cls is None:
+                continue
+            entry = _custom_node_entry(cls, root)
+            if entry and entry != _SELF_NODE_NAME:
+                needed.add(entry)
+        local = {n: f for n, f in fingerprint_entries(root, sorted(needed)).items() if f}
+        result.required_nodes = local
+        result.node_uploads = plan_sync(local, remote_fingerprints).upload
+    return result
+
+
+async def _run_preflight(workflow: dict, ui_workflow=None) -> _Preflight:
+    status = await _remote_status()
+    if status is None:
+        return _Preflight()
+    try:
+        return await asyncio.to_thread(_compute_preflight, workflow, ui_workflow, status)
+    except Exception as e:
+        print(f"[comfyui-modal] Preflight skipped: {e}")
+        return _Preflight()
+
+
+async def _upload_model_file(folder: str, name: str, path, size: int, on_progress=None) -> None:
+    """Upload one local model file to the Modal volume in chunks."""
+    offset = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = await asyncio.to_thread(f.read, _MODEL_UPLOAD_CHUNK)
+            if not chunk:
+                break
+            is_last = (offset + len(chunk)) >= size
+            await upload_model_chunk(
+                chunk_data=chunk,
+                folder=folder,
+                filename=name,
+                offset=offset,
+                is_last=is_last,
+            )
+            offset += len(chunk)
+            if on_progress:
+                on_progress(offset, size)
+
+
+async def _upload_custom_nodes(names, fingerprints: dict, on_progress=None) -> None:
+    """Upload custom node entries one at a time so no single request gets huge."""
+    root = _custom_nodes_root()
+    names = list(names)
+    for index, name in enumerate(names, start=1):
+        if on_progress:
+            on_progress(index, len(names), name)
+        archive = await asyncio.to_thread(build_archive, root, [name])
+        await sync_custom_nodes(archive, {name: fingerprints.get(name, "")}, [])
+
+
+async def _apply_preflight(preflight: _Preflight, notify) -> None:
+    """Upload whatever the workflow needs that Modal does not have yet."""
+    uploads = preflight.model_uploads
+    for index, model in enumerate(uploads, start=1):
+        label = f"Uploading model {index}/{len(uploads)} to Modal: {model.key}"
+        notify(label)
+
+        def progress(done: int, total: int, label: str = label) -> None:
+            percent = int(done * 100 / total) if total else 100
+            notify(f"{label} ({percent}%)")
+
+        await _upload_model_file(model.folder, model.path, model.abs_path, model.size, progress)
+
+    if preflight.node_uploads:
+        def node_progress(index: int, total: int, name: str) -> None:
+            notify(f"Syncing custom node {index}/{total} to Modal: {name}")
+
+        await _upload_custom_nodes(preflight.node_uploads, preflight.required_nodes, node_progress)
+
+    if uploads or preflight.node_uploads:
+        _invalidate_remote_status()
+
 _MODAL_TOML_PATH = os.path.expanduser("~/.modal.toml")
 _HF_TOKEN_PATH = os.path.join(os.path.dirname(__file__), ".hf_token")
 
@@ -449,16 +756,38 @@ async def _execute_job(item: tuple, item_id: int):
         )
         for missing_file in prepared_inputs.missing_files:
             print(f"[comfyui-modal] Warning: input image not found locally: {missing_file}")
-        result = await run_prompt(prepared_inputs.workflow, prepared_inputs.input_images)
+
+        def notify(message: str) -> None:
+            _send(sid, "comfymodal.status", {"message": message, "prompt_id": prompt_id})
+
+        # Checked again here: the volume may have changed while the prompt was queued.
+        preflight = await _run_preflight(remote_workflow)
+        if preflight.rejected:
+            raise RuntimeError(preflight.message)
+        await _apply_preflight(preflight, notify)
+        notify("Running on Modal GPU")
+        if preflight.required_nodes or preflight.required_models:
+            result = await run_prompt(
+                prepared_inputs.workflow,
+                prepared_inputs.input_images,
+                preflight.required_nodes,
+                list(preflight.required_models),
+            )
+        else:
+            result = await run_prompt(prepared_inputs.workflow, prepared_inputs.input_images)
         success = True
     except asyncio.CancelledError:
+        _send(sid, "comfymodal.status", {"message": "", "prompt_id": prompt_id})
         _send(sid, "execution_error", {"message": "cancelled", "prompt_id": prompt_id})
         _finish_job(task_key, prompt_id, outputs, success=False)
         raise
     except Exception as e:
+        _send(sid, "comfymodal.status", {"message": "", "prompt_id": prompt_id})
         _send(sid, "execution_error", {"message": str(e), "prompt_id": prompt_id})
         _finish_job(task_key, prompt_id, outputs, success=False)
         return
+
+    _send(sid, "comfymodal.status", {"message": "", "prompt_id": prompt_id})
 
     output_dir = os.path.join(_COMFYUI_ROOT, "output")
     os.makedirs(output_dir, exist_ok=True)
@@ -558,6 +887,24 @@ if _server:
         client_id = body.get("client_id", str(uuid.uuid4()))
         prompt_id = str(uuid.uuid4())
 
+        # Reject what can never run before a GPU container is started for it.
+        extra = body.get("extra_data") if isinstance(body.get("extra_data"), dict) else {}
+        pnginfo = extra.get("extra_pnginfo") if isinstance(extra.get("extra_pnginfo"), dict) else {}
+        if isinstance(workflow, dict):
+            preflight = await _run_preflight(
+                strip_placeholder_prefixes(workflow, collect_placeholder_names(Path(_MODELS_ROOT))),
+                pnginfo.get("workflow"),
+            )
+            if preflight.rejected:
+                return web.json_response(
+                    {
+                        "error": preflight.error,
+                        "node_errors": preflight.node_errors,
+                        "modal_missing_models": preflight.downloads,
+                    },
+                    status=400,
+                )
+
         import time
         async with _counter_lock:
             _item_counter += 1
@@ -595,6 +942,7 @@ if _server:
                 return web.json_response({"status": "error", "message": "each item needs url and filename"}, status=400)
         try:
             results = await batch_download_models(items, hf_token=_read_hf_token())
+            _invalidate_remote_status()
             for it, res in zip(items, results):
                 if isinstance(res, dict) and res.get("status") == "ok":
                     _create_placeholder_safe(it.get("save_path", "checkpoints"), it["filename"])
@@ -617,6 +965,7 @@ if _server:
 
         try:
             result = await download_model(url=url, filename=filename, save_path=save_path, hf_token=_read_hf_token())
+            _invalidate_remote_status()
             _create_placeholder_safe(save_path, filename)
             return web.json_response({"status": "ok", **result})
         except Exception as e:
@@ -747,6 +1096,7 @@ if _server:
             return web.json_response({"status": "error", "message": "folder and filename required"}, status=400)
         try:
             result = await delete_model(folder=folder, filename=filename)
+            _invalidate_remote_status()
             if isinstance(result, dict) and result.get("status") == "ok":
                 _remove_placeholder_safe(folder, filename)
             return web.json_response(result)
@@ -780,14 +1130,10 @@ if _server:
                         if size > 0:  # skip empty placeholder files
                             local_models.append({"folder": folder, "name": fname, "size": size})
 
-        # Scan local custom nodes
-        cn_root = os.path.join(_COMFYUI_ROOT, "custom_nodes")
-        local_custom_nodes = []
-        if os.path.isdir(cn_root):
-            for d in os.listdir(cn_root):
-                dpath = os.path.join(cn_root, d)
-                if os.path.isdir(dpath) and not d.startswith(".") and d != "__pycache__":
-                    local_custom_nodes.append(d)
+        # Scan local custom nodes (this plugin itself is never sent to Modal)
+        cn_root = _custom_nodes_root()
+        local_custom_nodes = list_local_entries(cn_root, exclude={_SELF_NODE_NAME})
+        local_fingerprints = await asyncio.to_thread(fingerprint_entries, cn_root, local_custom_nodes)
 
         # Compare
         remote_models = remote.get("models", [])
@@ -797,10 +1143,14 @@ if _server:
         synced_models = [m for m in local_models if f"{m['folder']}/{m['name']}" in remote_model_keys]
         pending_models = [m for m in local_models if f"{m['folder']}/{m['name']}" not in remote_model_keys]
 
-        remote_cn = set(remote.get("custom_nodes", []))
-        local_cn_set = set(local_custom_nodes)
-        synced_cn = sorted(local_cn_set & remote_cn)
-        pending_cn = sorted(local_cn_set - remote_cn)
+        remote_cn = set(remote.get("custom_node_entries", remote.get("custom_nodes", [])))
+        remote_fingerprints = remote.get("custom_node_fingerprints")
+        if isinstance(remote_fingerprints, dict):
+            # Pending also covers entries that changed locally since the last sync.
+            pending_cn = list(plan_sync(local_fingerprints, remote_fingerprints).upload)
+        else:
+            pending_cn = sorted(set(local_custom_nodes) - remote_cn)
+        synced_cn = sorted(set(local_custom_nodes) - set(pending_cn))
 
         return web.json_response({
             "status": "ok",
@@ -825,8 +1175,6 @@ if _server:
     @_server.routes.post("/comfymodal/sync/models")
     async def modal_sync_models(request: web.Request) -> web.Response:
         """Upload local models that are not yet on the remote volume."""
-        CHUNK_SIZE = 100 * 1024 * 1024  # 100MB chunks
-
         try:
             remote = await get_sync_status()
         except Exception as e:
@@ -860,25 +1208,11 @@ if _server:
         errors = []
         for item in to_upload:
             try:
-                file_size = item["size"]
-                offset = 0
-                with open(item["path"], "rb") as f:
-                    while True:
-                        chunk = f.read(CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        is_last = (offset + len(chunk)) >= file_size
-                        await upload_model_chunk(
-                            chunk_data=chunk,
-                            folder=item["folder"],
-                            filename=item["name"],
-                            offset=offset,
-                            is_last=is_last,
-                        )
-                        offset += len(chunk)
+                await _upload_model_file(item["folder"], item["name"], item["path"], item["size"])
                 uploaded += 1
             except Exception as e:
                 errors.append({"name": f"{item['folder']}/{item['name']}", "error": str(e)})
+        _invalidate_remote_status()
 
         result = {"status": "ok", "uploaded": uploaded, "total": len(to_upload)}
         if errors:
@@ -887,45 +1221,44 @@ if _server:
 
     @_server.routes.post("/comfymodal/sync/custom-nodes")
     async def modal_sync_custom_nodes(request: web.Request) -> web.Response:
-        """Package local custom_nodes directory and upload to Modal volume."""
-        import tarfile
-        import io
+        """Make the Modal volume mirror the local custom_nodes directory.
 
-        cn_root = os.path.join(_COMFYUI_ROOT, "custom_nodes")
-        if not os.path.isdir(cn_root):
+        Only entries that changed since the last sync are uploaded; entries that
+        no longer exist locally are removed from the volume.
+        """
+        cn_root = _custom_nodes_root()
+        if not cn_root.is_dir():
             return web.json_response({"status": "error", "message": "custom_nodes directory not found"}, status=400)
 
-        # Exclusion patterns
-        exclude_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv"}
-        exclude_extensions = {".pyc", ".pyo"}
+        try:
+            remote = await get_sync_status()
+        except Exception as e:
+            return web.json_response({"status": "error", "message": str(e)}, status=503)
+        remote = remote if isinstance(remote, dict) else {}
 
-        def tar_filter(tarinfo):
-            # Skip excluded directories and files
-            parts = tarinfo.name.split("/")
-            for part in parts:
-                if part in exclude_dirs:
-                    return None
-            if any(tarinfo.name.endswith(ext) for ext in exclude_extensions):
-                return None
-            return tarinfo
-
-        # Create tar.gz archive
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-            for node_dir in os.listdir(cn_root):
-                node_path = os.path.join(cn_root, node_dir)
-                if not os.path.isdir(node_path):
-                    continue
-                if node_dir.startswith(".") or node_dir == "__pycache__":
-                    continue
-                tar.add(node_path, arcname=node_dir, filter=tar_filter)
-
-        archive_data = buf.getvalue()
+        names = list_local_entries(cn_root, exclude={_SELF_NODE_NAME})
+        local = await asyncio.to_thread(fingerprint_entries, cn_root, names)
+        remote_fingerprints = remote.get("custom_node_fingerprints")
+        plan = plan_sync(
+            local,
+            remote_fingerprints if isinstance(remote_fingerprints, dict) else {},
+            remote.get("custom_node_entries", remote.get("custom_nodes", [])),
+            mirror=True,
+        )
 
         try:
-            result = await sync_custom_nodes(archive_data)
-            return web.json_response(result)
+            await _upload_custom_nodes(plan.upload, local)
+            if plan.delete:
+                await sync_custom_nodes(b"", {}, list(plan.delete))
         except Exception as e:
+            _invalidate_remote_status()
             return web.json_response({"status": "error", "message": str(e)}, status=500)
+        _invalidate_remote_status()
+        return web.json_response({
+            "status": "ok",
+            "nodes": names,
+            "updated": list(plan.upload),
+            "removed": list(plan.delete),
+        })
 
     print("[comfyui-modal] Routes registered: /comfymodal/prompt, /comfymodal/model/install, /comfymodal/models/batch-install, /comfymodal/health, /comfymodal/object_info, /comfymodal/cancel/{id}, /comfymodal/models, /comfymodal/models/inject, /comfymodal/sync/status, /comfymodal/sync/models, /comfymodal/sync/custom-nodes")

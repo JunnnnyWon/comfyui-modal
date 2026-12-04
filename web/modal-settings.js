@@ -58,6 +58,8 @@ let _deployPollTimer = null;
 let _deployState = "idle";
 let _hasChanges = false;
 let _deployWarning = "";
+// What the current job is doing before/while it runs on Modal (uploads, sync, ...).
+let _jobMessage = "";
 
 const STATUS_STYLE = {
   [STATUS.UNKNOWN]:    { color: "#888",    label: "Unknown" },
@@ -84,6 +86,11 @@ function updateStatusBanner() {
     text = "Error";
     bg = "#3d1010";
     color = "#e05050";
+  } else if (_jobMessage) {
+    text = _jobMessage;
+    bg = "#12283d";
+    color = "#4a90e2";
+    animation = "statusPulse 1.5s ease-in-out infinite";
   } else if (_hasChanges) {
     text = "Deploy needed";
     bg = "#3d2e00";
@@ -294,6 +301,12 @@ api.addEventListener("executing", (e) => {
   if (e?.detail?.node === null) setStatus(STATUS.OFFLINE);
 });
 api.addEventListener("execution_error", () => setStatus(STATUS.OFFLINE));
+// Sent by the server while it uploads models / custom nodes for a prompt, and
+// by modal-node.js while it downloads missing models. An empty message clears it.
+api.addEventListener("comfymodal.status", (e) => {
+  _jobMessage = e?.detail?.message || "";
+  updateStatusBanner();
+});
 
 // --- Toast notification ---
 function showToast(message, type) {
@@ -1045,15 +1058,19 @@ function buildPanel() {
     syncCNBtn.disabled = true;
     syncCNBtn.textContent = "Syncing Custom Nodes...";
     syncCNStatus.style.color = "#f5a623";
-    syncCNStatus.textContent = "Packaging and uploading custom nodes...";
+    syncCNStatus.textContent = "Uploading changed custom nodes...";
     try {
       const resp = await api.fetchApi(`${MODAL_PREFIX}/sync/custom-nodes`, { method: "POST" });
       const data = await resp.json();
       if (data.status === "ok") {
-        const count = (data.nodes || []).length;
+        const updated = (data.updated || []).length;
+        const removed = (data.removed || []).length;
+        const summary = updated || removed
+          ? `${updated} uploaded, ${removed} removed.`
+          : "Already up to date.";
         syncCNStatus.style.color = "#7ed321";
-        syncCNStatus.textContent = `Done! ${count} custom node(s) synced.`;
-        showToast(`${count} custom node(s) synced!`, "success");
+        syncCNStatus.textContent = `Done! ${summary}`;
+        showToast(`Custom nodes: ${summary}`, "success");
         await loadSyncStatus();
       } else {
         throw new Error(data.message || "Sync failed");
