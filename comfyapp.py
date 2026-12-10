@@ -20,7 +20,7 @@ if _NODE_DIR not in sys.path:
 # Bump this version whenever comfyapp.py (or a module it ships, like
 # workflow_inputs.py) changes. The custom node compares this against the last
 # deployed version and re-runs `modal deploy` only when the version changes.
-COMFYAPP_VERSION = "2.0.3"
+COMFYAPP_VERSION = "2.1.0"
 
 APP_NAME = "comfyui"
 VOLUME_NAME = "comfyui-models"
@@ -29,8 +29,46 @@ COMFYUI_PORT = 8188
 COMFYUI_API_PORT = 8189
 MODELS_PATH = "/root/models"
 CUSTOM_NODES_PATH = "/root/custom_nodes_vol"
+# Fingerprints of the custom node entries on the volume, written by the sync function.
+NODE_MANIFEST_NAME = ".comfyui-modal-manifest.json"
+# Model uploads are written under this suffix and renamed when complete.
+PARTIAL_SUFFIX = ".part"
 
 SUPPORTED_GPUS = ["a10g", "a100", "t4"]
+
+
+def _read_node_manifest() -> dict:
+    """Return {entry name: fingerprint} for the custom nodes volume."""
+    try:
+        with open(os.path.join(CUSTOM_NODES_PATH, NODE_MANIFEST_NAME), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items()}
+
+
+def _write_node_manifest(manifest: dict) -> None:
+    with open(os.path.join(CUSTOM_NODES_PATH, NODE_MANIFEST_NAME), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, sort_keys=True)
+
+
+def _is_node_entry(name: str, path: str) -> bool:
+    """A custom node package directory or single-file node on the volume."""
+    if name.startswith("."):
+        return False
+    return os.path.isdir(path) or (os.path.isfile(path) and name.endswith(".py"))
+
+
+def _safe_volume_path(root: str, *parts: str) -> str:
+    """Join parts under root, rejecting anything that would escape it."""
+    root_real = os.path.realpath(root)
+    target = os.path.realpath(os.path.join(root_real, *parts))
+    if target != root_real and not target.startswith(root_real + os.sep):
+        raise ValueError(f"Unsafe path: {'/'.join(parts)}")
+    return target
+
 
 image = (
     modal.Image.debian_slim(python_version="3.11")
@@ -146,60 +184,80 @@ def batch_download_models(items: list, hf_token: str = "") -> list:
     timeout=1800,
     volumes={CUSTOM_NODES_PATH: custom_nodes_vol},
 )
-def sync_custom_nodes_to_volume(archive_data: bytes) -> dict:
-    """Receive a tar.gz archive of custom nodes and extract to volume."""
+def sync_custom_nodes_to_volume(archive_data: bytes, fingerprints: dict = None, delete: list = None) -> dict:
+    """Apply an incremental custom node update to the volume.
+
+    ``archive_data`` is a tar.gz whose top-level entries replace the entries of
+    the same name. ``fingerprints`` maps each uploaded entry to its fingerprint,
+    which is stored in the manifest. ``delete`` lists entries to remove.
+    Entries not mentioned are left untouched.
+    """
     import tarfile
     import io
     import os
     import shutil
 
-    staging_dir = os.path.join(CUSTOM_NODES_PATH, ".staging")
+    fingerprints = fingerprints or {}
+    delete = delete or []
+    custom_nodes_vol.reload()
+    manifest = _read_node_manifest()
 
-    # Clean any leftover staging dir
+    def remove_entry(name: str) -> None:
+        if not name or name.startswith(".") or "/" in name or "\\" in name:
+            raise ValueError(f"Unsafe custom node name: {name!r}")
+        path = os.path.join(CUSTOM_NODES_PATH, name)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            os.remove(path)
+
+    staging_dir = os.path.join(CUSTOM_NODES_PATH, ".staging")
     if os.path.exists(staging_dir):
         shutil.rmtree(staging_dir)
-    os.makedirs(staging_dir)
 
-    # Extract to staging with path traversal protection
-    buf = io.BytesIO(archive_data)
-    with tarfile.open(fileobj=buf, mode="r:gz") as tar:
-        for member in tar.getmembers():
-            # Reject absolute paths and parent references
-            if member.name.startswith("/") or ".." in member.name.split("/"):
-                raise ValueError(f"Tar member '{member.name}' contains unsafe path")
-            # Verify resolved path stays within staging directory
-            member_path = os.path.normpath(os.path.join(staging_dir, member.name))
-            if not member_path.startswith(os.path.normpath(staging_dir)):
-                raise ValueError(f"Tar member '{member.name}' would extract outside target directory")
-        # Reset buffer and extract after validation
-        buf.seek(0)
-        with tarfile.open(fileobj=buf, mode="r:gz") as tar2:
-            tar2.extractall(path=staging_dir)
+    updated = []
+    if archive_data:
+        os.makedirs(staging_dir)
+        buf = io.BytesIO(archive_data)
+        staging_real = os.path.realpath(staging_dir)
+        with tarfile.open(fileobj=buf, mode="r:gz") as tar:
+            for member in tar.getmembers():
+                if member.name.startswith("/") or ".." in member.name.split("/"):
+                    raise ValueError(f"Tar member '{member.name}' contains unsafe path")
+                member_path = os.path.realpath(os.path.join(staging_real, member.name))
+                if member_path != staging_real and not member_path.startswith(staging_real + os.sep):
+                    raise ValueError(f"Tar member '{member.name}' would extract outside target directory")
+                if member.issym() or member.islnk():
+                    raise ValueError(f"Tar member '{member.name}' is a link")
+            tar.extractall(path=staging_dir, filter="data")
 
-    # Swap: remove old content, move staging content into place
-    for item in os.listdir(CUSTOM_NODES_PATH):
-        if item == ".staging":
-            continue
-        item_path = os.path.join(CUSTOM_NODES_PATH, item)
-        if os.path.isdir(item_path):
-            shutil.rmtree(item_path)
-        else:
-            os.remove(item_path)
+        for name in sorted(os.listdir(staging_dir)):
+            remove_entry(name)
+            shutil.move(os.path.join(staging_dir, name), os.path.join(CUSTOM_NODES_PATH, name))
+            manifest[name] = str(fingerprints.get(name, ""))
+            updated.append(name)
+        shutil.rmtree(staging_dir)
 
-    # Move extracted items from staging to volume root
-    for item in os.listdir(staging_dir):
-        src = os.path.join(staging_dir, item)
-        dst = os.path.join(CUSTOM_NODES_PATH, item)
-        shutil.move(src, dst)
+    removed = []
+    for name in delete:
+        remove_entry(name)
+        manifest.pop(name, None)
+        removed.append(name)
 
-    # Clean up staging
-    shutil.rmtree(staging_dir)
-
+    # Drop manifest records for entries that no longer exist.
+    manifest = {
+        name: fingerprint
+        for name, fingerprint in manifest.items()
+        if os.path.lexists(os.path.join(CUSTOM_NODES_PATH, name))
+    }
+    _write_node_manifest(manifest)
     custom_nodes_vol.commit()
 
-    # List what was extracted
-    nodes = [d for d in os.listdir(CUSTOM_NODES_PATH) if os.path.isdir(os.path.join(CUSTOM_NODES_PATH, d))]
-    return {"status": "ok", "nodes": nodes}
+    nodes = sorted(
+        name for name in os.listdir(CUSTOM_NODES_PATH)
+        if _is_node_entry(name, os.path.join(CUSTOM_NODES_PATH, name))
+    )
+    return {"status": "ok", "nodes": nodes, "updated": updated, "removed": removed, "fingerprints": manifest}
 
 
 @app.function(
@@ -216,26 +274,49 @@ def get_volume_status() -> dict:
     vol.reload()
     custom_nodes_vol.reload()
 
-    # Scan models
+    # "models" lists the files directly inside each folder (used by the Models panel).
+    # "model_files" lists every file recursively, with a path relative to its folder.
     models = []
+    model_files = []
     if os.path.isdir(MODELS_PATH):
-        for folder in os.listdir(MODELS_PATH):
+        for folder in sorted(os.listdir(MODELS_PATH)):
             folder_path = os.path.join(MODELS_PATH, folder)
-            if not os.path.isdir(folder_path):
+            if not os.path.isdir(folder_path) or folder.startswith("."):
                 continue
-            for fname in os.listdir(folder_path):
-                fpath = os.path.join(folder_path, fname)
-                if os.path.isfile(fpath):
-                    models.append({"folder": folder, "name": fname, "size": os.path.getsize(fpath)})
+            for current, dirnames, filenames in os.walk(folder_path):
+                dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                for fname in sorted(filenames):
+                    if fname.startswith(".") or fname.endswith(PARTIAL_SUFFIX):
+                        continue
+                    fpath = os.path.join(current, fname)
+                    if not os.path.isfile(fpath):
+                        continue
+                    size = os.path.getsize(fpath)
+                    relative = os.path.relpath(fpath, folder_path).replace(os.sep, "/")
+                    model_files.append({"folder": folder, "path": relative, "size": size})
+                    if current == folder_path:
+                        models.append({"folder": folder, "name": fname, "size": size})
 
-    # Scan custom nodes
+    # "custom_nodes" lists package directories; fingerprints also cover single-file nodes.
     custom_nodes = []
+    entries = []
     if os.path.isdir(CUSTOM_NODES_PATH):
-        for d in os.listdir(CUSTOM_NODES_PATH):
-            if os.path.isdir(os.path.join(CUSTOM_NODES_PATH, d)):
+        for d in sorted(os.listdir(CUSTOM_NODES_PATH)):
+            path = os.path.join(CUSTOM_NODES_PATH, d)
+            if not _is_node_entry(d, path):
+                continue
+            entries.append(d)
+            if os.path.isdir(path):
                 custom_nodes.append(d)
 
-    return {"models": models, "custom_nodes": custom_nodes}
+    manifest = _read_node_manifest()
+    return {
+        "models": models,
+        "model_files": model_files,
+        "custom_nodes": custom_nodes,
+        "custom_node_entries": entries,
+        "custom_node_fingerprints": {name: manifest.get(name, "") for name in entries},
+    }
 
 
 @app.function(
@@ -268,21 +349,36 @@ def upload_model_to_volume(file_data: bytes, folder: str, filename: str) -> dict
     volumes={MODELS_PATH: vol},
 )
 def upload_model_chunk(chunk_data: bytes, folder: str, filename: str, offset: int, is_last: bool) -> dict:
-    """Upload a model file chunk to the volume. Chunks are appended sequentially."""
+    """Upload a model file chunk to the volume. Chunks are appended sequentially.
+
+    ``filename`` may contain sub-folders. Data is written to ``<filename>.part``
+    and renamed after the last chunk, so an interrupted upload never looks like
+    a complete model.
+    """
     import os
-    from pathlib import Path
 
-    dest = Path(MODELS_PATH) / folder / filename
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest = _safe_volume_path(MODELS_PATH, folder, *filename.replace("\\", "/").split("/"))
+    partial = dest + PARTIAL_SUFFIX
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
 
-    mode = "ab" if offset > 0 else "wb"
-    with open(dest, mode) as f:
+    if offset > 0:
+        # A new container may serve this chunk; pick up what earlier chunks committed.
+        vol.reload()
+        current = os.path.getsize(partial) if os.path.exists(partial) else 0
+        if current != offset:
+            raise RuntimeError(
+                f"Upload of {folder}/{filename} is out of sync (have {current} bytes, expected {offset})"
+            )
+
+    with open(partial, "ab" if offset > 0 else "wb") as f:
         f.write(chunk_data)
 
     if is_last:
+        os.replace(partial, dest)
         vol.commit()
-        return {"status": "ok", "path": str(dest), "size": os.path.getsize(dest)}
+        return {"status": "ok", "path": dest, "size": os.path.getsize(dest)}
 
+    vol.commit()
     return {"status": "partial", "offset": offset + len(chunk_data)}
 
 
@@ -293,40 +389,217 @@ class _ComfyAPIMixin:
     def startup(self):
         import os
         import shutil
+        import threading
+
+        self._nodes_lock = threading.Lock()
+        self._loaded_nodes = {}
+        self._attempted_nodes = {}
+        self._node_install_errors = {}
 
         # Symlink models from volume into ComfyUI
         comfy_models = "/root/comfy/ComfyUI/models"
-        if os.path.isdir(comfy_models):
+        if os.path.isdir(comfy_models) and not os.path.islink(comfy_models):
             shutil.rmtree(comfy_models)
-        os.symlink(MODELS_PATH, comfy_models)
+        if not os.path.islink(comfy_models):
+            os.symlink(MODELS_PATH, comfy_models)
 
-        # Sync custom nodes from volume into ComfyUI
         vol.reload()
         custom_nodes_vol.reload()
-        comfy_custom_nodes = "/root/comfy/ComfyUI/custom_nodes"
-        vol_cn_path = CUSTOM_NODES_PATH
-        if os.path.isdir(vol_cn_path):
-            for node_dir in os.listdir(vol_cn_path):
-                src = os.path.join(vol_cn_path, node_dir)
-                dst = os.path.join(comfy_custom_nodes, node_dir)
-                if os.path.isdir(src) and not os.path.exists(dst):
-                    os.symlink(src, dst)
-                    # Install requirements if present
-                    req_file = os.path.join(src, "requirements.txt")
-                    if os.path.isfile(req_file):
-                        try:
-                            subprocess.run(
-                                [sys.executable, "-m", "pip", "install", "-r", req_file],
-                                capture_output=True, timeout=600
-                            )
-                        except Exception as e:
-                            print(f"[comfyui-modal] WARNING: Failed to install requirements for {node_dir}: {e}")
+        self._link_custom_nodes()
+        self._start_comfy()
+        self._wait_for_comfy()
 
+    def _start_comfy(self):
+        # `comfy launch` is a wrapper that runs ComfyUI as a child process. Give it
+        # its own process group so _stop_comfy can stop the whole tree.
         self._proc = subprocess.Popen(
             ["comfy", "launch", "--", "--listen", "0.0.0.0",
              f"--port={COMFYUI_API_PORT}", "--disable-auto-launch"],
+            start_new_session=True,
         )
-        self._wait_for_comfy()
+
+    def _comfy_port_open(self):
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            return sock.connect_ex(("127.0.0.1", COMFYUI_API_PORT)) == 0
+
+    def _stop_comfy(self):
+        """Stop ComfyUI and wait until its port is free again."""
+        import os
+        import signal
+
+        proc = getattr(self, "_proc", None)
+        if proc is None:
+            return
+
+        def signal_tree(sig):
+            try:
+                os.killpg(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                if proc.poll() is None:
+                    proc.send_signal(sig)
+
+        def wait_until_stopped(seconds):
+            deadline = time.time() + seconds
+            while time.time() < deadline:
+                if proc.poll() is not None and not self._comfy_port_open():
+                    return True
+                time.sleep(0.2)
+            return False
+
+        signal_tree(signal.SIGTERM)
+        if not wait_until_stopped(15):
+            signal_tree(signal.SIGKILL)
+            if not wait_until_stopped(10):
+                raise RuntimeError("Could not stop the running ComfyUI process")
+        self._proc = None
+
+    def _link_custom_nodes(self):
+        """Symlink volume custom nodes into ComfyUI and install their requirements.
+
+        Records the fingerprint of every linked entry in ``self._loaded_nodes`` so
+        a later request can tell whether the running ComfyUI is out of date.
+        """
+        import os
+
+        comfy_custom_nodes = "/root/comfy/ComfyUI/custom_nodes"
+        os.makedirs(comfy_custom_nodes, exist_ok=True)
+
+        # Entries deleted from the volume leave dangling symlinks behind.
+        for name in os.listdir(comfy_custom_nodes):
+            dst = os.path.join(comfy_custom_nodes, name)
+            if os.path.islink(dst) and not os.path.exists(dst):
+                os.unlink(dst)
+
+        manifest = _read_node_manifest()
+        previous = getattr(self, "_loaded_nodes", {})
+        loaded = {}
+        errors = {}
+        if os.path.isdir(CUSTOM_NODES_PATH):
+            for name in sorted(os.listdir(CUSTOM_NODES_PATH)):
+                src = os.path.join(CUSTOM_NODES_PATH, name)
+                if not _is_node_entry(name, src):
+                    continue
+                dst = os.path.join(comfy_custom_nodes, name)
+                if os.path.lexists(dst) and not os.path.islink(dst):
+                    # The image already ships this node (e.g. ComfyUI-Manager); keep it.
+                    continue
+                if not os.path.lexists(dst):
+                    os.symlink(src, dst)
+                fingerprint = manifest.get(name, "")
+                loaded[name] = fingerprint
+                if name in previous and previous[name] == fingerprint:
+                    if name in self._node_install_errors:
+                        errors[name] = self._node_install_errors[name]
+                    continue
+                error = self._install_node_requirements(name, src)
+                if error:
+                    errors[name] = error
+        self._loaded_nodes = loaded
+        self._node_install_errors = errors
+
+    def _install_node_requirements(self, name, src):
+        """pip-install a node's requirements.txt. Returns an error summary or ''."""
+        import os
+
+        req_file = os.path.join(src, "requirements.txt")
+        if not os.path.isfile(req_file):
+            return ""
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", req_file],
+                capture_output=True, text=True, timeout=600,
+            )
+        except Exception as e:
+            print(f"[comfyui-modal] WARNING: Failed to install requirements for {name}: {e}")
+            return str(e)
+        if result.returncode != 0:
+            tail = (result.stderr or result.stdout or "").strip()[-600:]
+            print(f"[comfyui-modal] WARNING: pip install failed for {name}:\n{tail}")
+            return tail or f"pip exited with code {result.returncode}"
+        return ""
+
+    def _ensure_custom_nodes(self, required):
+        """Restart ComfyUI when the volume holds custom nodes newer than the loaded ones.
+
+        ``required`` maps entry name to the fingerprint the caller just synced.
+        Memory snapshots and warm containers keep running the ComfyUI process
+        that was started earlier, which only knows the nodes of that moment.
+        """
+        if not required:
+            return
+
+        def is_current(name, fingerprint):
+            return (
+                self._loaded_nodes.get(name) == fingerprint
+                or self._attempted_nodes.get(name) == fingerprint
+            )
+
+        with self._nodes_lock:
+            if all(is_current(n, f) for n, f in required.items()):
+                return
+            print("[comfyui-modal] Custom nodes changed on the volume; restarting ComfyUI")
+            self._stop_comfy()
+            try:
+                custom_nodes_vol.reload()
+            except Exception as e:
+                print(f"[comfyui-modal] WARNING: could not reload custom nodes volume: {e}")
+            self._link_custom_nodes()
+            # Remember what was asked for, so an entry that cannot be loaded does
+            # not restart ComfyUI again on every prompt.
+            self._attempted_nodes.update(required)
+            self._start_comfy()
+            self._wait_for_comfy()
+
+    def _ensure_models(self, required):
+        """Reload the models volume when a model the workflow needs is not visible.
+
+        A running container keeps the view of the volume it started with, so a
+        model uploaded or downloaded afterwards is invisible until a reload.
+        ``required`` lists ``folder/path`` keys relative to the models volume.
+        """
+        import os
+
+        if not required:
+            return
+
+        def missing():
+            result = []
+            for key in required:
+                try:
+                    path = _safe_volume_path(MODELS_PATH, *str(key).split("/"))
+                except ValueError:
+                    continue
+                if not os.path.isfile(path):
+                    result.append(key)
+            return result
+
+        if not missing():
+            return
+        with self._nodes_lock:
+            if not missing():
+                return
+            try:
+                vol.reload()
+                return
+            except Exception as e:
+                # reload() refuses while ComfyUI holds model files open.
+                print(f"[comfyui-modal] Models volume reload needs a ComfyUI restart: {e}")
+            self._stop_comfy()
+            try:
+                vol.reload()
+            except Exception as e:
+                print(f"[comfyui-modal] WARNING: could not reload models volume: {e}")
+            self._start_comfy()
+            self._wait_for_comfy()
+
+    def _install_error_note(self):
+        errors = getattr(self, "_node_install_errors", None)
+        if not errors:
+            return ""
+        names = ", ".join(sorted(errors))
+        return f" Note: installing requirements on Modal failed for custom node(s): {names}."
 
     @modal.enter(snap=False)
     def restore(self):
@@ -334,12 +607,7 @@ class _ComfyAPIMixin:
 
     @modal.exit()
     def shutdown(self):
-        if self._proc and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
+        self._stop_comfy()
 
     def _wait_for_comfy(self):
         import urllib.request
@@ -358,10 +626,19 @@ class _ComfyAPIMixin:
             return json.loads(r.read())
 
     @modal.method()
-    def run_prompt(self, workflow: dict, input_images: dict = None) -> dict:
+    def run_prompt(
+        self,
+        workflow: dict,
+        input_images: dict = None,
+        required_nodes: dict = None,
+        required_models: list = None,
+    ) -> dict:
         import urllib.request
         import urllib.error
         from pathlib import Path
+
+        self._ensure_models(required_models)
+        self._ensure_custom_nodes(required_nodes)
 
         if input_images:
             from workflow_inputs import stage_remote_input_images
@@ -397,11 +674,11 @@ class _ComfyAPIMixin:
                         for err in err_info.get("errors", []):
                             msgs.append(f"{class_type}: {err.get('message', 'unknown error')}")
                     if msgs:
-                        raise RuntimeError(f"Workflow validation failed: {'; '.join(msgs)}") from e
+                        raise RuntimeError(f"Workflow validation failed: {'; '.join(msgs)}.{self._install_error_note()}") from e
                 # Fallback: use the message field
                 msg = error_data.get("message", "") or error_data.get("error", "")
                 if msg:
-                    raise RuntimeError(f"Workflow validation failed: {msg}") from e
+                    raise RuntimeError(f"Workflow validation failed: {msg}.{self._install_error_note()}") from e
             except (json.JSONDecodeError, RuntimeError):
                 if isinstance(sys.exc_info()[1], RuntimeError):
                     raise

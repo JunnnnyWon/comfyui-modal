@@ -63,9 +63,18 @@ def _modal_error_handler(func):
 
 
 @_modal_error_handler
-async def run_prompt(workflow: dict, input_images: dict = None) -> dict:
+async def run_prompt(
+    workflow: dict,
+    input_images: dict = None,
+    required_nodes: dict = None,
+    required_models: list = None,
+) -> dict:
+    # The requirements are only sent when set, so a not-yet-redeployed app keeps working.
+    args = (workflow, input_images or {})
+    if required_nodes or required_models:
+        args += (required_nodes or {}, required_models or [])
     return await asyncio.to_thread(
-        lambda: _api().run_prompt.remote(workflow, input_images or {}),
+        lambda: _api().run_prompt.remote(*args),
     )
 
 
@@ -101,9 +110,9 @@ async def delete_model(folder: str, filename: str) -> dict:
 
 
 @_modal_error_handler
-async def sync_custom_nodes(archive_data: bytes) -> dict:
+async def sync_custom_nodes(archive_data: bytes, fingerprints: dict = None, delete: list = None) -> dict:
     return await asyncio.to_thread(
-        lambda: _sync_custom_nodes_fn.remote(archive_data),
+        lambda: _sync_custom_nodes_fn.remote(archive_data, fingerprints or {}, delete or []),
     )
 
 
